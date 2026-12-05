@@ -1,0 +1,35 @@
+{
+  "format": "sidepulse-animation-profile",
+  "version": 1,
+  "name": "SidePulse Dock",
+  "animations": {
+    "blocked_error": "ember-attention",
+    "completed": "custom:claude-done",
+    "idle_ready": "off",
+    "lid_closed": "lid-closed",
+    "lid_open": "ember-lid-open",
+    "long_task_progress": "custom:claude-scanner",
+    "tool_running": "custom:claude-scanner",
+    "unknown": "off",
+    "waiting_for_input": "custom:claude-attention",
+    "working": "custom:claude-scanner"
+  },
+  "custom_animations": {
+    "custom:claude-scanner": {
+      "name": "Claude Lauflicht",
+      "program": "#FFA040 #220200 #220200 #220200 #220200 #220200 #220200 #220200\n0:#220200 420ms ease-out;1:#FFA040 280ms pulse;2:#FFA040 560ms pulse;3:#FFA040 840ms pulse;4:#FFA040 840ms pulse 140ms;5:#FFA040 560ms pulse 420ms;6:#FFA040 280ms pulse 700ms;7:#FFA040 420ms ease-in 560ms\n7:#220200 420ms ease-out;6:#FFA040 280ms pulse;5:#FFA040 560ms pulse;4:#FFA040 840ms pulse;3:#FFA040 840ms pulse 140ms;2:#FFA040 560ms pulse 420ms;1:#FFA040 280ms pulse 700ms;0:#FFA040 420ms ease-in 560ms\nrepeat\n"
+    },
+    "custom:claude-done": {
+      "name": "Claude Fertig",
+      "program": "#FFFFFF 120ms ease-out\n#FF7A1A 160ms\n#FFFFFF 160ms\n#FF7A1A 160ms\n#FFFFFF 160ms\n#0A2A30 600ms cosine\n"
+    },
+    "custom:claude-idle": {
+      "name": "Claude Ruhe",
+      "program": "0:#120200 600ms cosine;1:#000000 600ms cosine;2:#000000 600ms cosine;3:#000000 600ms cosine;4:#000000 600ms cosine;5:#000000 600ms cosine;6:#000000 600ms cosine;7:#000000 600ms cosine\n0:#2E0C00 1.4s pulse\nrepeat\n"
+    },
+    "custom:claude-attention": {
+      "name": "Claude Anfrage",
+      "program": "#2A0800 300ms cosine\n#FFFFFF 90ms ease-out\n#2A0800 160ms\n#FFFFFF 90ms ease-out\n#2A0800 200ms\n#2A0800 1.2s\nrepeat\n"
+    }
+  }
+}

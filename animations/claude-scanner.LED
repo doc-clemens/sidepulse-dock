@@ -1,0 +1,4 @@
+#FFA040 #220200 #220200 #220200 #220200 #220200 #220200 #220200
+0:#220200 420ms ease-out;1:#FFA040 280ms pulse;2:#FFA040 560ms pulse;3:#FFA040 840ms pulse;4:#FFA040 840ms pulse 140ms;5:#FFA040 560ms pulse 420ms;6:#FFA040 280ms pulse 700ms;7:#FFA040 420ms ease-in 560ms
+7:#220200 420ms ease-out;6:#FFA040 280ms pulse;5:#FFA040 560ms pulse;4:#FFA040 840ms pulse;3:#FFA040 840ms pulse 140ms;2:#FFA040 560ms pulse 420ms;1:#FFA040 280ms pulse 700ms;0:#FFA040 420ms ease-in 560ms
+repeat
