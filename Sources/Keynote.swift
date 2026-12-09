@@ -143,6 +143,13 @@ enum KeynoteReader {
         }
         return out
     }
+    /// Laeuft eine Praesentation oder ein Probelauf? (Wiedergabefenster haben keinen normalen Fenstertyp)
+    static func presenting() -> Bool {
+        guard let app = running() else { return false }
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 0.5)
+        return ((attr(ax, "AXWindows") as? [AXUIElement]) ?? []).contains { (attr($0, "AXSubrole") as? String) == "AXUnknown" }
+    }
     /// bester Kandidat: Element mit Timer-Kennung, sonst der erste Zeit-Text, der nicht die Uhrzeit ist
     static func read(includeStandard: Bool = false) -> KeynoteReading? {
         let c = candidates(includeStandard: includeStandard)
@@ -247,6 +254,8 @@ final class KeynoteWatcher {
         let now = Date()
         if now.timeIntervalSince(settingsRead) > 2 { settings = KeynoteSettings.load(); settingsRead = now }
         var reading: KeynoteReading? = nil
+        let presenting = AXIsProcessTrusted() && KeynoteReader.presenting()
+        if presenting != presentationRunning { DispatchQueue.main.async { presentationRunning = presenting } }
         if settings.enabled && AXIsProcessTrusted() && KeynoteReader.running() != nil {
             reading = KeynoteReader.read()
             // "In Fenster abspielen": die Moderatoransicht ist dann ein normales Fenster, seltener nachsehen

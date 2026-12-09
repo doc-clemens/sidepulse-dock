@@ -2351,6 +2351,8 @@ func runLoop(args: [String]) -> Never {
 
 /// true im Dienst (run): Schreibbefehle gehen an die Nachbildung; Demos melden sie per Notification
 var isService = false
+/// Keynote-Praesentation/Probelauf laeuft (Keynote.swift): Bildschirm-Reflexion aus
+var presentationRunning = false
 let mirrorNote = Notification.Name("io.github.doc-clemens.sidepulse-dock.mirror")
 let demoNote = Notification.Name("io.github.doc-clemens.sidepulse-dock.demo")
 /// Demo: bis wann der zuletzt geschriebene Effekt noch stehen soll (der Dienst wartet so lange)
@@ -2707,6 +2709,9 @@ final class GlowOverlay {
         ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.asleep = true; self?.rebuild() }
         ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.asleep = false; self?.rebuild() }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.rebuild() }
+        for n in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {
+            ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.lastCoverCheck = 0; self?.lastDockCheck = 0 }
+        }
         rebuild()
         let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(t, forMode: .common)
@@ -2722,6 +2727,29 @@ final class GlowOverlay {
         return "\(s.frame)|\(s.visibleFrame.minY)"
     }
     private var target = NSRect.zero, current = NSRect.zero, lastDockCheck = 0.0
+    private var covered = false, lastCoverCheck = 0.0, loggedCovered: String? = nil
+    /// Deckt ein Fenster einer anderen App den ganzen Bildschirm ab (Keynote-Praesentation, Vollbild, Videos)?
+    /// Dann ist das Dock nicht zu sehen, auch wenn es laut Bedienungshilfen noch an seinem Platz steht.
+    private func screenCovered(_ screen: NSScreen?) -> Bool {
+        guard let s = screen, let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+        let primaryH = NSScreen.screens.first?.frame.height ?? s.frame.height
+        // Bildschirm in Fenster-Koordinaten (oben links)
+        let scr = CGRect(x: s.frame.minX, y: primaryH - s.frame.maxY, width: s.frame.width, height: s.frame.height)
+        let me = ProcessInfo.processInfo.processIdentifier
+        var who: String? = nil
+        for w in list {
+            guard (w[kCGWindowLayer as String] as? Int ?? -1) >= 0,
+                  (w[kCGWindowOwnerPID as String] as? Int32) != me,
+                  (w[kCGWindowAlpha as String] as? Double ?? 1) > 0.05,
+                  let bd = w[kCGWindowBounds as String] as? [String: Any],
+                  let b = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
+            let owner = w[kCGWindowOwnerName as String] as? String ?? ""
+            if ["Dock", "Window Server", "WindowManager", "Wallpaper", "Control Center", "Notification Center", "SystemUIServer"].contains(owner) { continue }
+            if b.minX <= scr.minX + 1 && b.minY <= scr.minY + 1 && b.maxX >= scr.maxX - 1 && b.maxY >= scr.maxY - 1 { who = owner; break }
+        }
+        if who != loggedCovered { loggedCovered = who; log(who.map { "Bildschirm-Reflexion aus: Vollbild (\($0))" } ?? "Bildschirm-Reflexion: Vollbild vorbei") }
+        return who != nil
+    }
 
     func rebuild() {
         for p in panels { p.panel.orderOut(nil) }
@@ -2753,7 +2781,9 @@ final class GlowOverlay {
         let t = Date().timeIntervalSince1970
         if force || t - lastDockCheck >= 0.15 {   // oft genug, um dem Ein-/Ausfahren des Docks zu folgen
             lastDockCheck = t
-            target = dock.frame(on: dockScreen()) ?? .zero
+            if t - lastCoverCheck >= 0.5 || force { lastCoverCheck = t; covered = presentationRunning || screenCovered(dockScreen()) }
+            // Praesentation oder Vollbild (Dock ausgeblendet): keine Reflexion, sonst leuchtet sie ueber die Folien
+            target = covered ? .zero : (dock.frame(on: dockScreen()) ?? .zero)
             if current == .zero { current = target }
         }
         guard let p = panels.first else { return }
