@@ -21,7 +21,9 @@
 //   sidepulse-dock run [--match claude,node] [--any] [--no-ack] [--no-eq] [--no-battery] [--no-auto-awake] [--no-siri] [--verbose]
 //   sidepulse-dock install-profile <ordner-mit-profil>
 //   sidepulse-dock demo all|meter|breathe|seen|rest|chatgpt|both|attention|eq
+//   8. Keynote-Timer (hoechste Prioritaet, Keynote.swift): Countdown der Moderatoransicht als Balken, gruen -> gelb -> rot pulsierend.
 //   sidepulse-dock status
+//   sidepulse-dock keynote status|watch|on|off|yellow 20%|1m
 import AppKit
 import AVFoundation
 import CoreMedia
@@ -1593,6 +1595,9 @@ func runLoop(args: [String]) -> Never {
     MenuBarController.shared.start()   // Menueleiste (companion/MenuBar.swift)
     let dev = Device(), meter = Meter()
     dev.refresh()
+    // Keynote-Timer (Keynote.swift): liest ~1x/s im Hintergrund
+    let keynote = KeynoteWatcher(); keynote.start()
+    var keynoteActive = false, keynoteProg = "", keynoteWrite = Date.distantPast
     AVCaptureDevice.requestAccess(for: .audio) { ok in if !ok { log("keine Mikrofon-Berechtigung (Systemeinstellungen > Datenschutz > Mikrofon)") } }
 
     var coreListening = false, coreSince: Date?, coreWasOff = false, coreFresh = false, dictating = false, dictQuietSince: Date?, dictCooldown = Date.distantPast
@@ -1773,6 +1778,7 @@ func runLoop(args: [String]) -> Never {
     func reassertAll(_ why: String) {
         workHolding = false; lidHolding = false; closedHolding = false; attnHolding = false; battHolding = false
         lastSplitProg = ""; lastMeterProg = ""; needsReassert = holding; nextPoll = Date(); batteryChanged = true
+        keynoteProg = ""
         if verbose { log("neu schreiben (\(why))") }
     }
     powerSourceHandler = {
@@ -1821,6 +1827,7 @@ func runLoop(args: [String]) -> Never {
         if overrideWas {
             overrideWas = false
             if eqShowing { endEQ("Menue") }
+            keynoteProg = ""
             workHolding = false; lidHolding = false; closedHolding = false; attnHolding = false; battHolding = false
             lastSplitProg = ""; lastMeterProg = ""; needsReassert = holding; nextPoll = now
         }
@@ -1834,6 +1841,31 @@ func runLoop(args: [String]) -> Never {
         if now.timeIntervalSince(lostCheck) >= 2 {
             lostCheck = now
             if dev.takeLostWrite() { reassertAll("Schreibfehler") }
+        }
+        // Keynote-Timer: solange eine Praesentation mit Countdown laeuft, gehoert ihm die ganze Leiste
+        // (ueber Siri, Agenten und Musik; nur der Akku-Flash kommt noch kurz davor)
+        if let kd = keynote.display {
+            if !keynoteActive {
+                keynoteActive = true; keynoteProg = ""
+                log("Keynote-Timer an (\(clockText(kd.remaining)) von \(clockText(kd.total)))")
+                if eqShowing { endEQ("Keynote") }
+                if meter.running { meter.stop() }
+                micActive = false; smoothed = 0; siriState = "off"; siriMeterOn = false; siriTap.stop()
+            }
+            let prog = keynoteProgram(kd)
+            // nur bei Aenderung schreiben (hoechstens 1x/s); Ueberziehung (Wiederholprogramm) nur alle 20 s auffrischen
+            let refresh = kd.phase == .over ? 20.0 : 3.0
+            if (prog != keynoteProg && now.timeIntervalSince(keynoteWrite) >= 0.9) || now.timeIntervalSince(keynoteWrite) >= refresh {
+                if prog != keynoteProg && (kd.phase == .over) != (keynoteProg.hasSuffix("repeat")) { log("Keynote-Timer: \(kd.phase.rawValue)") }
+                dev.write(prog, hold: kd.phase == .over ? 30 : 5)
+                keynoteProg = prog; keynoteWrite = now
+            }
+            return
+        } else if keynoteActive {
+            keynoteActive = false; keynoteProg = ""
+            log("Keynote-Timer aus (Praesentation beendet)")
+            dev.write("off 1ms", hold: 0)   // Daemon uebernimmt wieder
+            reassertAll("Keynote vorbei")
         }
         // Siri: Zuhoeren / Verarbeiten / Antworten
         if !noSiri {
@@ -2264,7 +2296,8 @@ func runLoop(args: [String]) -> Never {
         }
         func label(_ src: String) -> String { src == musicSrc ? "Music" : (agentWord(src) ?? src) }
         var l = "", r = ""
-        if now.timeIntervalSince(flashStart) < flashSeconds + 0.3 { l = "\(flashTheme.name) done" }
+        if keynoteActive, !keynote.statusText.isEmpty { l = keynote.statusText }
+        else if now.timeIntervalSince(flashStart) < flashSeconds + 0.3 { l = "\(flashTheme.name) done" }
         else if siriState != "off" && siriState != "fade" { l = "Siri" }
         else if micActive || meter.running { l = "\(micTheme.name) dictation" }
         else if splitActive, let p = splitPair { l = label(p.0); r = label(p.1) }
@@ -3114,6 +3147,8 @@ case "overlay-preview":   // Test: overlay-preview <png> <8 Hexfarben>
     GlowOverlay().preview(cs.count == 8 ? cs : Array(repeating: (255, 160, 64), count: 8), path: argv.first ?? "/tmp/overlay.png")
 case "reset-awake":   // fuer uninstall.sh: SidePulse zurueck auf "When Agents Work"
     if sleepPolicy() == "always" { setSleepPolicy("agents"); print("SidePulse-Wachhalten zurueck auf \"agents\"") } else { print("SidePulse-Wachhalten: \(sleepPolicy() ?? "?") (unveraendert)") }
+case "keynote":
+    keynoteCLI(argv)
 case "status":
     let d = Device()
     print(d.refresh() ? "Daemon ok, Modus \(d.mode), Geraete: \(d.targets.map { $0.target })" : "Daemon nicht erreichbar")
@@ -3166,6 +3201,8 @@ case "demo":
         d.write("off 400ms cosine", hold: 0); print("fertig (\(n) Beats)")
     case "siri":
         demoSiri(d); d.write("off 300ms", hold: 0); print("fertig")
+    case "keynote":
+        demoKeynote(d, total: Int(argv.dropFirst().first ?? "") ?? 40); d.write("off 400ms cosine", hold: 0); print("done")
     case "battery", "akku":
         demoBattery(d); d.write("off 400ms cosine", hold: 0); print("fertig")
     case "all", "tour":
@@ -3202,5 +3239,5 @@ case "demo":
         print("Pegel-Demo fertig")
     }
 default:
-    print("Aufruf: sidepulse-dock run|overlay on|off|install-profile <ordner>|status|demo [all|meter|breathe|seen|rest|chatgpt|both|attention|eq|battery|battery-flash|siri]")
+    print("Aufruf: sidepulse-dock run|overlay on|off|install-profile <ordner>|status|demo [all|meter|breathe|seen|rest|chatgpt|both|attention|eq|battery|battery-flash|siri|keynote]|keynote status|watch|on|off|yellow 20%")
 }

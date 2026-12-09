@@ -524,6 +524,7 @@ final class MenuBarController: NSObject {
         add(demoTitle, #selector(demoItem))
         demoMenuItem = m.items.last
         add("Music Light Show", #selector(toggleLightShow), on: lightShowOn)
+        add("Keynote Timer", #selector(toggleKeynote), on: KeynoteSettings.load().enabled)
         add("SidePulse Icon in Menu Bar", #selector(toggleSidePulseBar), on: sidePulseBarOn)
         add("Open Simulator", #selector(simulatorItem))
         m.addItem(.separator())
@@ -755,6 +756,10 @@ final class MenuBarController: NSObject {
         lightShowOn.toggle()
         var st = MenuSettings.load(); st.lightShow = lightShowOn; st.save()
         log("Music Light Show \(lightShowOn ? "an" : "aus (klassischer Equalizer)")")
+    }
+    @objc private func toggleKeynote() {
+        var k = KeynoteSettings.load(); k.enabled.toggle(); k.save()
+        log("Keynote-Timer \(k.enabled ? "an" : "aus")")
     }
     @objc private func toggleSidePulseBar() {
         let domain = "gui/\(getuid())"
