@@ -14,7 +14,8 @@
 //   3. Equalizer, solange Apple Music spielt (Core-Audio-Tap, Musik bleibt hoerbar):
 //      Mitte Violett im Takt pulsierend, nach aussen immer heller bis Lavendel.
 //   4. Anfrage-Blinken fuer ChatGPT/Codex (Marineblau, 2x weiss); Claude kommt aus dem Profil.
-//   5. Akkustand im Leerlauf, ganz dunkel: gruen (je LED 12,5 %), 11-20 % gelb/orange, <= 10 % rot pulsierend.
+//   5. Akkustand im Leerlauf, ganz dunkel: gruen (je LED 12,5 %), 11-20 % gelb/orange, <= 10 % rot pulsierend;
+//      beim Laden pulsiert die oberste LED kraeftig. Netzteil an/ab oder Deckel zu: ~1 s Akkustand ueber allem anderen.
 //   6. Am Netzteil SidePulse-Wachhalten auf "always", auf Akku "agents" (aus mit --no-auto-awake).
 //   7. Siri (hoechste Prioritaet): Zuhoeren im Takt der Stimme, Verarbeiten als Wellen, Antworten als weissliche Impulse.
 //   sidepulse-dock run [--match claude,node] [--any] [--no-ack] [--no-eq] [--no-battery] [--no-auto-awake] [--no-siri] [--verbose]
@@ -33,6 +34,7 @@ import IOKit
 import ImageIO
 import JavaScriptCore
 import IOKit.ps
+import IOKit.pwr_mgt
 import ScreenCaptureKit
 
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -285,6 +287,19 @@ final class Device {
     var rowDone: [String: String] = [:]
     var daemonOK = false
     var writeErrors = 0, lastWriteErrorLog = Date.distantPast
+    /// ein Schreibbefehl ging schief oder der Daemon ist neu verbunden: gehaltene Programme muessen neu geschrieben werden
+    private var lostWrite = false
+    func takeLostWrite() -> Bool { writeLock.lock(); defer { writeLock.unlock() }; let l = lostWrite; lostWrite = false; return l }
+    private func markLostWrite() { writeLock.lock(); lostWrite = true; writeLock.unlock() }
+    /// wartet, bis alle Schreibbefehle beim Daemon sind (z. B. vor dem Ruhezustand)
+    func flushWrites(timeout: Double) {
+        let end = Date().addingTimeInterval(timeout)
+        while Date() < end {
+            writeLock.lock(); let busy = writeBusy; writeLock.unlock()
+            if !busy { return }
+            usleep(10_000)
+        }
+    }
 
     @discardableResult
     func refresh() -> Bool {
@@ -320,7 +335,7 @@ final class Device {
                 guard let t = d["target"] as? String else { return nil }
                 return ((d["device_id"] as? String) ?? (d["root"] as? String) ?? "", t)
             }
-            if !daemonOK { log("SidePulse-Daemon verbunden, \(targets.count) Geraet(e)") }
+            if !daemonOK { log("SidePulse-Daemon verbunden, \(targets.count) Geraet(e)"); markLostWrite() }
             daemonOK = true
         } catch {
             if daemonOK { log("SidePulse-Daemon nicht erreichbar: \(error)") }
@@ -384,6 +399,7 @@ final class Device {
                                        "target": t.target, "hold_seconds": hold], timeout: 2)
             } catch {
                 // Fehler hoechstens alle 30 s ins Log (sonst flutet z. B. ein haengendes Geraet das Log)
+                markLostWrite()
                 writeErrors += 1
                 if Date().timeIntervalSince(lastWriteErrorLog) > 30 {
                     log("write_led fehlgeschlagen (\(writeErrors)x): \(error)"); lastWriteErrorLog = Date(); writeErrors = 0
@@ -1221,6 +1237,38 @@ func batteryState() -> BatteryState? {
 /// Wird vom IOKit-Callback gesetzt, wenn sich Akku/Netzteil aendert
 var batteryChanged = true
 var powerChangedGlobal = true
+/// Aufrufe aus den IOKit-Callbacks (C-Funktionen ohne Kontext) in den Dienst
+var powerSourceHandler: (() -> Void)?
+var clamshellHandler: ((Bool) -> Void)?
+var systemPowerHandler: ((UInt32, Int) -> Void)?
+var systemPowerPort: io_connect_t = 0
+let battFlashNote = Notification.Name("io.github.doc-clemens.sidepulse-dock.battery-flash")
+
+/// Deckel auf/zu sofort melden (IOPMrootDomain, kIOPMMessageClamshellStateChange), nicht erst beim naechsten Abfragen
+func watchClamshell() {
+    let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+    guard svc != 0, let port = IONotificationPortCreate(kIOMainPortDefault) else { log("Deckel: keine Benachrichtigung moeglich"); return }
+    defer { IOObjectRelease(svc) }
+    CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(port).takeUnretainedValue(), .commonModes)
+    var note: io_object_t = 0
+    let kr = IOServiceAddInterestNotification(port, svc, kIOGeneralInterest, { _, _, msg, arg in
+        if msg == 0xE003_4100 { clamshellHandler?(Int(bitPattern: arg) & 1 != 0) }   // kIOPMMessageClamshellStateChange, Bit 0 = zu
+    }, nil, &note)
+    if kr != KERN_SUCCESS { log("Deckel: Benachrichtigung fehlgeschlagen (\(kr))") }
+}
+
+/// Ruhezustand/Aufwachen melden; jede Schlaf-Anfrage muss mit IOAllowPowerChange beantwortet werden
+func watchSystemPower() {
+    var port: IONotificationPortRef?
+    var note: io_object_t = 0
+    systemPowerPort = IORegisterForSystemPower(nil, &port, { _, _, msg, arg in
+        let a = Int(bitPattern: arg)
+        if let h = systemPowerHandler { h(msg, a) }
+        else if msg == 0xE000_0270 || msg == 0xE000_0280 { IOAllowPowerChange(systemPowerPort, a) }
+    }, &note)
+    guard systemPowerPort != 0, let p = port else { log("Ruhezustand: keine Benachrichtigung moeglich"); return }
+    CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(p).takeUnretainedValue(), .commonModes)
+}
 
 /// Grünton auf unterster Helligkeit: x = 0 sattes Dunkelgrün, x = 1 helles Mintgrün (Kanalsumme ~24)
 func batteryGreen(_ x: Double) -> RGB {
@@ -1230,13 +1278,18 @@ func batteryGreen(_ x: Double) -> RGB {
 }
 
 /// 8 LEDs = 100 %, je LED 12,5 %, aufgerundet. Gruen > 20 %, Gelb->Orange 11-20 %, rot pulsierend <= 10 %.
-func batteryProgram(_ b: BatteryState) -> String {
+/// Beim Laden pulsiert die oberste LED kraeftig (auch bei <= 10 %, dann statt des Warnpulses).
+/// flash: kurze Einblendung bei Ereignissen (Netzteil an/ab, Deckel zu): schnell ein, schnellerer Ladepuls.
+func batteryProgram(_ b: BatteryState, flash: Bool = false) -> String {
     let off: RGB = (0, 0, 0)
     var cols = [RGB](repeating: off, count: 8)
     var top = 0
-    if b.pct <= 10 {
+    let fade = flash ? "120ms ease-out" : "600ms cosine"
+    if b.pct <= 10 && !b.charging {
         cols[0] = (8, 0, 0)
-        return (0..<8).map { "\($0):\(hex(cols[$0])) 600ms cosine" }.joined(separator: ";") + "\n0:#1C0000 2s pulse\nrepeat"
+        return (0..<8).map { "\($0):\(hex(cols[$0])) \(fade)" }.joined(separator: ";") + "\n0:#1C0000 \(flash ? "900ms" : "2s") pulse\nrepeat"
+    } else if b.pct <= 10 {
+        cols[0] = (20, 0, 0)
     } else if b.pct <= 20 {
         cols[0] = (20, 6, 0); cols[1] = (20, 16, 0); top = 1   // dunkleres Orange an LED 0, Gelb oben
     } else {
@@ -1246,11 +1299,14 @@ func batteryProgram(_ b: BatteryState) -> String {
         for i in 0..<n { cols[i] = batteryGreen(Double(i) / 7) }
         top = n - 1
     }
-    var prog = (0..<8).map { "\($0):\(hex(cols[$0])) 600ms cosine" }.joined(separator: ";")
-    if b.charging {   // beim Laden atmet die oberste LED ganz sanft
-        let c = cols[top]
-        prog += "\n\(top):\(hex((min(255, c.0 * 1.9), min(255, c.1 * 1.9), min(255, c.2 * 1.9)))) 2.4s pulse\nrepeat"
+    var peak: RGB?
+    if b.charging {   // beim Laden pulsiert die oberste LED: von deutlich dunkler bis fast volle Helligkeit ihrer Farbe
+        let c = cols[top], k = 220 / max(1, c.0, c.1, c.2)
+        peak = (c.0 * k, c.1 * k, c.2 * k)
+        cols[top] = (c.0 * 0.4, c.1 * 0.4, c.2 * 0.4)
     }
+    var prog = (0..<8).map { "\($0):\(hex(cols[$0])) \(fade)" }.joined(separator: ";")
+    if let p = peak { prog += "\n\(top):\(hex(p)) \(flash ? "900ms" : "2.4s") pulse\nrepeat" }
     return prog
 }
 
@@ -1554,8 +1610,8 @@ func runLoop(args: [String]) -> Never {
     var battHolding = false, battProg = "", battWrite = Date.distantPast, battRead = Date.distantPast
     var batt = batteryState()
     var powerChanged = true, powerCheck = Date.distantPast, lastOnAC: Bool?, neverLogged = false
-    if !noBattery || !noAutoAwake, let src = IOPSNotificationCreateRunLoopSource({ _ in batteryChanged = true; powerChangedGlobal = true }, nil)?.takeRetainedValue() {
-        CFRunLoopAddSource(CFRunLoopGetMain(), src, .defaultMode)
+    if !noBattery || !noAutoAwake, let src = IOPSNotificationCreateRunLoopSource({ _ in batteryChanged = true; powerChangedGlobal = true; powerSourceHandler?() }, nil)?.takeRetainedValue() {
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
     }
     // Siri (hoechste Prioritaet)
     let siri = SiriLight(), siriTap = MusicTap(); siriTap.label = "Siri-Stimme"
@@ -1605,7 +1661,7 @@ func runLoop(args: [String]) -> Never {
     let musicSrc = "Musik"
     var flashStart = Date.distantPast, flashTheme = claudeTheme, lastFlashPoll = Date.distantPast
     var lastRowDone: [String: String] = [:], rowDoneInit = false, rowFlash = false
-    var lidWasClosed = false, battShowUntil = Date.distantPast, battShowing = false
+    var lidWasClosed = false
     var lastTouch: [String: Date] = [:], prevSrcState: [String: String] = [:], prevMusicPlaying = false
     var splitPair: (String, String)? = nil
     func checkDone(_ now: Date) {
@@ -1698,6 +1754,59 @@ func runLoop(args: [String]) -> Never {
             demoUntil = Date().addingTimeInterval(3)
         }
     }
+    // Akku-Flash: Netzteil an/ab oder Deckel zu -> ~1 s Akkustand, ueber allem anderen (Agenten, Musik, Siri, Fertig-Blinken)
+    let battFlashSeconds = 1.2
+    var battFlashUntil = Date.distantPast, battFlashing = false, lastBattFlash = Date.distantPast, lastLidFlash = Date.distantPast
+    var flashOnAC = batt?.onAC
+    func startBattFlash(_ why: String, charging: Bool? = nil, demo: Bool = false) {
+        guard !noBattery, var b = batteryState() else { return }
+        let now = Date()
+        if !demo && (manualOverride || mirrorMode || now < demoUntil) { return }   // Menue/Demo hat die Leiste
+        if now.timeIntervalSince(lastBattFlash) < 0.3 { return }   // nie schneller als die Leiste mitkommt
+        if let c = charging { b.charging = c && b.pct < 100 }   // beim Anstecken meldet macOS "laedt" oft erst Sekunden spaeter
+        lastBattFlash = now
+        dev.write(batteryProgram(b, flash: true), hold: battFlashSeconds + 0.8)
+        battFlashUntil = now.addingTimeInterval(battFlashSeconds); battFlashing = true
+        log("Akku-Flash (\(why)): \(b.pct) %\(b.charging ? ", laedt" : "")")
+    }
+    /// alles Gehaltene neu schreiben (nach Schreibfehlern, Aufwachen, Daemon-Neustart)
+    func reassertAll(_ why: String) {
+        workHolding = false; lidHolding = false; closedHolding = false; attnHolding = false; battHolding = false
+        lastSplitProg = ""; lastMeterProg = ""; needsReassert = holding; nextPoll = Date(); batteryChanged = true
+        if verbose { log("neu schreiben (\(why))") }
+    }
+    powerSourceHandler = {
+        guard let b = batteryState(), b.onAC != flashOnAC else { return }
+        let first = flashOnAC == nil
+        flashOnAC = b.onAC
+        if !first { startBattFlash(b.onAC ? "Netzteil an" : "Netzteil ab", charging: b.onAC) }
+    }
+    clamshellHandler = { closed in
+        guard closed, Date().timeIntervalSince(lastLidFlash) > 3 else { return }
+        lastLidFlash = Date(); startBattFlash("Deckel zu")
+    }
+    systemPowerHandler = { msg, arg in
+        switch msg {
+        case 0xE000_0270: IOAllowPowerChange(systemPowerPort, arg)   // darf schlafen?
+        case 0xE000_0280:   // schlaeft gleich: bei zugeklapptem Deckel den Akku-Flash noch zeigen, dann erst freigeben
+            if lidClosed() && !lidWasClosed && Date().timeIntervalSince(lastLidFlash) > 3 { lastLidFlash = Date(); startBattFlash("Deckel zu, vor dem Ruhezustand") }
+            let wait = battFlashing ? battFlashUntil.timeIntervalSinceNow - 0.05 : 0
+            dev.flushWrites(timeout: 1)
+            if wait > 0.05 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + min(wait, 1.5)) { IOAllowPowerChange(systemPowerPort, arg) }
+            } else { IOAllowPowerChange(systemPowerPort, arg) }
+        case 0xE000_0300:   // aufgewacht: Leiste kann ihr Programm verloren haben -> jetzt und nach 3 s neu schreiben
+            log("aufgewacht")
+            reassertAll("aufgewacht")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { reassertAll("aufgewacht, 3 s") }
+            if let b = batteryState(), b.onAC != flashOnAC { powerSourceHandler?() }
+        default: break
+        }
+    }
+    watchClamshell()
+    watchSystemPower()
+    DistributedNotificationCenter.default().addObserver(forName: battFlashNote, object: nil, queue: .main) { _ in startBattFlash("Demo", demo: true) }
+    var lostCheck = Date.distantPast
     let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
         let now = Date()
         // Menue steuert das Licht (aus/Taschenlampe): Automatik pausiert, danach alles neu setzen
@@ -1715,7 +1824,18 @@ func runLoop(args: [String]) -> Never {
             workHolding = false; lidHolding = false; closedHolding = false; attnHolding = false; battHolding = false
             lastSplitProg = ""; lastMeterProg = ""; needsReassert = holding; nextPoll = now
         }
-        // Siri: Zuhoeren / Verarbeiten / Antworten, ueber allem anderen
+        // Akku-Flash hat Vorrang vor allem; danach alles neu setzen
+        if battFlashing {
+            if now < battFlashUntil { return }
+            battFlashing = false; dev.write("off 1ms", hold: 0)   // Daemon uebernimmt wieder
+            reassertAll("Akku-Flash vorbei")
+        }
+        // Schreibbefehl verloren (Daemon antwortete nicht, z. B. kurz nach dem Aufwachen): hoechstens alle 2 s neu schreiben
+        if now.timeIntervalSince(lostCheck) >= 2 {
+            lostCheck = now
+            if dev.takeLostWrite() { reassertAll("Schreibfehler") }
+        }
+        // Siri: Zuhoeren / Verarbeiten / Antworten
         if !noSiri {
             if now.timeIntervalSince(siriCheck) >= 0.15 {
                 siriCheck = now
@@ -1923,13 +2043,6 @@ func runLoop(args: [String]) -> Never {
                 log(String(format: "EQ rms %.4f (%.1f dBFS) bass %.4f level %.2f ref %.4f beats %d", a.rms, 20 * log10(max(a.rms, 1e-7)), a.bass, eq.level, eq.ref, eq.beats))
             }
         }
-        // Zugeklappt ohne Netzteil: 2 s Akkustand, dann zurueck zum Agent
-        if now < battShowUntil { return }
-        if battShowing {
-            battShowing = false; dev.write("off 1ms", hold: 0)
-            workHolding = false; lidHolding = false; attnHolding = false; battHolding = false
-            lastSplitProg = ""; needsReassert = holding; nextPoll = now
-        }
         // Fertig-Blinken einer Sitzung, waehrend andere weiterarbeiten: ganze Leiste, danach Arbeitslicht
         if rowFlash && !splitActive && !eqShowing {
             let ft = now.timeIntervalSince(flashStart)
@@ -1980,9 +2093,8 @@ func runLoop(args: [String]) -> Never {
             }
         }
         lidIsClosed = lidClosed()
-        if lidIsClosed && !lidWasClosed, let b = batteryState(), !b.onAC {
-            dev.write(batteryProgram(b), hold: 2.5); battShowUntil = now.addingTimeInterval(2); battShowing = true
-            log("Deckel zu: Akku \(b.pct) % fuer 2 s")
+        if lidIsClosed && !lidWasClosed && now.timeIntervalSince(lastLidFlash) > 3 {   // falls die Benachrichtigung fehlte
+            lastLidFlash = now; startBattFlash("Deckel zu"); lidWasClosed = true; return
         }
         lidWasClosed = lidIsClosed
         checkDone(now)
@@ -3006,6 +3118,10 @@ case "status":
     let d = Device()
     print(d.refresh() ? "Daemon ok, Modus \(d.mode), Geraete: \(d.targets.map { $0.target })" : "Daemon nicht erreichbar")
     print("Mikrofon:", recordingMatch(names: ["claude"], any: true) ?? "niemand nimmt auf")
+case "demo" where argv.first == "battery-flash", "battery-flash":
+    // laufenden Dienst den Akku-Flash zeigen lassen (wie beim Anstecken/Abziehen/Zuklappen)
+    DistributedNotificationCenter.default().postNotificationName(battFlashNote, object: nil, userInfo: nil, deliverImmediately: true)
+    print("Akku-Flash angefordert (falls SidePulse Dock laeuft)"); exit(0)
 case "demo":
     // dem laufenden Dienst Bescheid geben, damit er nicht dazwischen schreibt (jede Sekunde, am Ende "end")
     let demoBeat = DispatchSource.makeTimerSource(queue: .global())
@@ -3086,5 +3202,5 @@ case "demo":
         print("Pegel-Demo fertig")
     }
 default:
-    print("Aufruf: sidepulse-dock run|overlay on|off|install-profile <ordner>|status|demo [all|meter|breathe|seen|rest|chatgpt|both|attention|eq|battery|siri]")
+    print("Aufruf: sidepulse-dock run|overlay on|off|install-profile <ordner>|status|demo [all|meter|breathe|seen|rest|chatgpt|both|attention|eq|battery|battery-flash|siri]")
 }
