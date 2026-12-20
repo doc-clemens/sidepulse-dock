@@ -14,7 +14,7 @@ grep -q 'if demoHue { then' "$BUILD/Hue.swift" && grep -q 'if demoHue { return }
 grep -q 'recHook(program)' "$BUILD/main.swift" && grep -q 'case "render-gif"' "$BUILD/main.swift" || { echo "patch failed" >&2; exit 1; }
 swiftc -O -o "$BUILD/recorder" "$BUILD"/*.swift 2>&1 | grep error: >&2 || true
 mkdir -p "$ROOT/assets"
-SCENARIOS="${*:-working done attention voice chatgpt split lightshow siri battery panel panel-torch panel-history panel-hue}"
+SCENARIOS="${*:-working done attention voice chatgpt split lightshow siri battery keynote charger panel panel-torch panel-history panel-hue}"
 for s in $SCENARIOS; do
   ext=gif; case "$s" in panel*) ext=png;; esac
   DEMO_ANIMATIONS="$ROOT/animations" "$BUILD/recorder" render-gif "$s" "$ROOT/assets/$s.$ext" &

@@ -56,6 +56,11 @@ func scenario(_ name: String, _ d: Device) -> Double {
         for (p, ch) in [(100, false), (60, false), (20, false), (8, false), (50, true)] {
             show(batteryProgram(BatteryState(pct: p, charging: ch, onAC: ch)), 2.6)
         }
+    case "keynote": demoKeynote(d, total: 12, overtime: 4)
+    case "charger":   // plugging in the charger at 62 %, unplugging, lid closed at 35 %
+        show(batteryProgram(BatteryState(pct: 62, charging: true, onAC: true), flash: true), 2.2); show("off 300ms", 0.8)
+        show(batteryProgram(BatteryState(pct: 62, charging: false, onAC: false), flash: true), 2.2); show("off 300ms", 0.8)
+        show(batteryProgram(BatteryState(pct: 35, charging: false, onAC: false), flash: true), 2.2); show("off 300ms", 0.8)
     default: print("unknown scenario \(name)"); exit(1)
     }
     return Date().timeIntervalSince(t0)
